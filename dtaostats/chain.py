@@ -164,8 +164,28 @@ def block_hash(rpc, number: int) -> str:
     return h
 
 
-def fetch_snapshot(rpc, block_hash_: str, netuids: list[int] | None = None) -> dict:
-    """Read every value the model needs at one block; returns a JSON-able snapshot."""
+def unconverted_key(netuid: int, target: int) -> str:
+    """UnconvertedGammaEmission (netuid, target): alpha allotted to a gamma share and not
+    yet converted (a double map, Identity both)."""
+    return "0x" + (prefix(S, "UnconvertedGammaEmission") + encode_u16(netuid) + encode_u16(target)).hex()
+
+
+def _query(rpc, keys: list[str], block_hash_: str) -> dict[str, str | None]:
+    values: dict[str, str | None] = {}
+    for start in range(0, len(keys), QUERY_CHUNK):
+        res = rpc.call("state_queryStorageAt", [keys[start : start + QUERY_CHUNK], block_hash_])
+        for change_set in res:
+            for k, v in change_set["changes"]:
+                values[k] = v
+    return values
+
+
+def fetch_snapshot(rpc, block_hash_: str, netuids: list[int] | None = None,
+                   gamma_pairs: list[tuple[int, int]] | None = None) -> dict:
+    """Read every value the model needs at one block; returns a JSON-able snapshot.
+
+    `gamma_pairs` (netuid, target) are read in the same query; pairs the block's gamma
+    shares name that were not given cost one more small query."""
     if netuids is None:
         netuids = list_netuids(rpc, block_hash_)
     keys: list[str] = []
@@ -177,12 +197,9 @@ def fetch_snapshot(rpc, block_hash_: str, netuids: list[int] | None = None) -> d
         for name, pallet, item, hasher, kind, default in PER_SUBNET:
             keys.append(map_key(pallet, item, hasher, n))
             slots.append((n, name, kind, default))
-    values: dict[str, str | None] = {}
-    for start in range(0, len(keys), QUERY_CHUNK):
-        res = rpc.call("state_queryStorageAt", [keys[start : start + QUERY_CHUNK], block_hash_])
-        for change_set in res:
-            for k, v in change_set["changes"]:
-                values[k] = v
+    hinted = [tuple(p) for p in (gamma_pairs or []) if p[0] in netuids]
+    keys += [unconverted_key(n, t) for n, t in hinted]
+    values = _query(rpc, keys, block_hash_)
     snap: dict = {"hash": block_hash_, "globals": {}, "subnets": {}}
     for key, (owner, name, kind, default) in zip(keys, slots):
         v = decode(kind, values.get(key))
@@ -194,6 +211,13 @@ def fetch_snapshot(rpc, block_hash_: str, netuids: list[int] | None = None) -> d
             snap["globals"][name] = v
         else:
             snap["subnets"].setdefault(owner, {})[name] = v
+    pairs = [(n, t) for n, sub in snap["subnets"].items() for t, _ in sub["gamma_shares"]]
+    missing = [p for p in pairs if p not in hinted]
+    if missing:
+        values.update(_query(rpc, [unconverted_key(n, t) for n, t in missing], block_hash_))
+    for n, sub in snap["subnets"].items():
+        sub["unconverted"] = {str(t): decode("u64", values.get(unconverted_key(n, t))) or 0
+                              for t, _ in sub["gamma_shares"]}
     g = snap["globals"]
     if g["bar_quantile"] is None:
         g["bar_quantile"] = _DEFAULT_QUANTILE
@@ -202,6 +226,10 @@ def fetch_snapshot(rpc, block_hash_: str, netuids: list[int] | None = None) -> d
     snap["block"] = g["block"]
     snap["subnets"] = {n: s for n, s in snap["subnets"].items() if s["added"]}
     return snap
+
+
+def gamma_pairs(snap: dict) -> list[tuple[int, int]]:
+    return [(n, t) for n, sub in snap["subnets"].items() for t, _ in sub["gamma_shares"]]
 
 
 def snapshot_to_json(snap: dict) -> dict:
@@ -222,17 +250,21 @@ def runtime_version(rpc, block_hash_: str) -> int:
 
 def record_raw(rpc, block_hash_: str) -> dict:
     """Everything a run reads at one block, as the node returned it (for a fake node in tests)."""
+    storage: dict[str, str] = {}
+
+    class Recorder:
+        def call(self, method, params=None):
+            res = rpc.call(method, params)
+            if method == "state_queryStorageAt":
+                for cs in res:
+                    for k, v in cs["changes"]:
+                        if v is not None:
+                            storage[k] = v
+            return res
+
+    fetch_snapshot(Recorder(), block_hash_)
     header = rpc.call("chain_getHeader", [block_hash_])
-    netuid_keys = rpc.call("state_getKeysPaged", [value_key(S, "NetworksAdded"), 1000, None, block_hash_])
-    netuids = sorted(int.from_bytes(bytes.fromhex(k[len(value_key(S, "NetworksAdded")):]), "little")
-                     for k in netuid_keys)
-    keys = [value_key(p, i) for _, p, i, _, _ in GLOBALS]
-    keys += [map_key(p, i, h, n) for n in netuids for _, p, i, h, _, _ in PER_SUBNET]
-    storage = {}
-    for start in range(0, len(keys), 2000):
-        for cs in rpc.call("state_queryStorageAt", [keys[start:start + 2000], block_hash_]):
-            for k, v in cs["changes"]:
-                if v is not None:
-                    storage[k] = v
+    pre = value_key(S, "NetworksAdded")
+    netuid_keys = rpc.call("state_getKeysPaged", [pre, 1000, None, block_hash_])
     return {"hash": block_hash_, "header": header, "netuid_keys": netuid_keys, "storage": storage,
             "runtime": rpc.call("state_getRuntimeVersion", [block_hash_])}

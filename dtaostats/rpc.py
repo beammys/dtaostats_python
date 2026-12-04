@@ -135,6 +135,18 @@ class _WebSocket:
         body = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
         self.sock.sendall(bytes([0x80 | opcode, 0x80 | len(data)]) + mask + body)
 
+    @staticmethod
+    def _backoff(err, attempt: int) -> float:
+        """Seconds before a retry: a node that rate-limits (HTTP 429, as the public
+        endpoints do) is given its Retry-After or a growing pause, other faults a short one."""
+        code = getattr(err, "code", None)
+        if code == 429 or "429" in str(err):
+            try:
+                return min(float(err.headers.get("Retry-After")), 60.0)
+            except (AttributeError, TypeError, ValueError):
+                return min(5.0 * 2 ** attempt, 60.0)
+        return min(2.0 * (attempt + 1), 5.0)
+
     def close(self) -> None:
         try:
             self._send_control(0x8, b"")
@@ -149,7 +161,7 @@ class _WebSocket:
 class Rpc:
     """call() and batch() over http(s):// or ws(s)://; reconnects a broken websocket once."""
 
-    def __init__(self, url: str, timeout: float = 60.0, retries: int = 2):
+    def __init__(self, url: str, timeout: float = 60.0, retries: int = 3):
         self.url = url
         self.timeout = timeout
         self.retries = retries
@@ -200,7 +212,7 @@ class Rpc:
                 last = e
                 self.close()
                 if attempt < self.retries:
-                    time.sleep(min(2.0 * (attempt + 1), 5.0))
+                    time.sleep(self._backoff(e, attempt))
         raise RpcError(f"node {mask_url(self.url)} unreachable: {last}")
 
     def close(self) -> None:

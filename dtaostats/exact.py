@@ -185,6 +185,162 @@ def sell_alpha(s: dict, alpha: int, fee_rate: int | None = None) -> tuple[int, i
     return dx, dy, fee
 
 
+# -- the swap engine with a price limit (swap/pallet/swap_step.rs) --------------------------
+GAMMA_EMISSION_MAX_SLIPPAGE_BPS = 200
+TAO_USD_PRICE_MAX_AGE = 300
+TAO_USD_PRICE_MAX_STEP_PARTS = 66_000  # Perbill
+MIN_GAMMA_AMOUNT = 100_000_000
+
+
+def _price_after(q: int, alpha: int, tao: int) -> int:
+    w2 = U64F64.from_int(q)
+    w1 = U64F64.from_int(PERQ - q)
+    return U64F64.mul(U64F64.safe_div(w1, w2), U64F64.safe_div(U64F64.from_int(tao), U64F64.from_int(alpha)))
+
+
+def _fee(amount: int, fee_rate: int, drop: bool) -> int:
+    if drop:
+        return 0
+    return U64F64.to_int(U64F64.mul(U64F64.from_int(amount),
+                                    U64F64.safe_div(U64F64.from_int(fee_rate), U64F64.from_int(65_535))))
+
+
+def _delta_in_to_limit(s: dict, buy: bool, current: int, limit: int) -> int:
+    q = s["balancer_quote"]
+    if buy:  # calculate_quote_delta_in: T * ((limit / current)^w1 - 1)
+        num, den, w, reserve = limit, current, PERQ - q, s["tao_in"]
+    else:  # calculate_base_delta_in: A * ((current / limit)^w2 - 1)
+        num, den, w, reserve = current, limit, q, s["alpha_in"]
+    r = pow_ratio_scaled(num, den, w, PERQ, 1024, PERQ)
+    if r is None:
+        return 0
+    e = U64F64.from_int(min(r, U64_MAX))
+    frac = U64F64.sub(U64F64.safe_div(e, U64F64.from_int(PERQ)), U64F64.one)
+    return U64F64.to_int(U64F64.mul(U64F64.from_int(reserve), frac))
+
+
+def swap_quote(s: dict, buy: bool, amount: int, limit_rao: int, drop_fees: bool):
+    """(delta_in, delta_out, fee) of a swap of `amount` with a price limit in rao per alpha,
+    or None where the runtime returns an error. Nothing is applied."""
+    limit = U64F64.safe_div(U64F64.from_int(limit_rao), U64F64.from_int(1_000_000_000))
+    current = current_price(s)
+    if buy and not current < limit or (not buy) and not current > limit:
+        return None  # PriceLimitExceeded
+    fee = _fee(amount, s["fee_rate"], drop_fees)
+    req = amount - fee
+    q = s["balancer_quote"]
+    if buy:
+        e = _exp_scaled(q, s["tao_in"], req, False)
+        out = U64F64.to_int(U64F64.mul(U64F64.from_int(s["alpha_in"]), U64F64.sub(U64F64.one, e)))
+        target = _price_after(q, max(s["alpha_in"] - out, 0), s["tao_in"] + req)
+        closer = target <= limit
+    else:
+        e = _exp_scaled(q, s["alpha_in"], req, True)
+        out = U64F64.to_int(U64F64.mul(U64F64.from_int(s["tao_in"]), U64F64.sub(U64F64.one, e)))
+        target = _price_after(q, s["alpha_in"] + req, max(s["tao_in"] - out, 0))
+        closer = target >= limit
+    if closer:
+        delta_in = req
+    else:
+        delta_in = _delta_in_to_limit(s, buy, current, limit)
+        fr = 0 if drop_fees else s["fee_rate"]
+        fee = U64F64.to_int(U64F64.mul(U64F64.from_int(delta_in), U64F64.safe_div(
+            U64F64.from_int(fr), U64F64.sub(U64F64.from_int(65_535), U64F64.from_int(fr)))))
+        if buy:
+            e = _exp_scaled(q, s["tao_in"], delta_in, False)
+            out = U64F64.to_int(U64F64.mul(U64F64.from_int(s["alpha_in"]), U64F64.sub(U64F64.one, e)))
+        else:
+            e = _exp_scaled(q, s["alpha_in"], delta_in, True)
+            out = U64F64.to_int(U64F64.mul(U64F64.from_int(s["tao_in"]), U64F64.sub(U64F64.one, e)))
+    if delta_in and not out:
+        return None  # ReservesTooLow
+    return delta_in, out, fee
+
+
+def _apply_buy(s: dict, delta_in: int, out: int, amount: int) -> None:
+    s["alpha_in"] -= out
+    s["alpha_out"] += out
+    s["tao_in"] += delta_in
+    s["volume"] += amount
+
+
+def _apply_sell(s: dict, delta_in: int, out: int) -> None:
+    s["alpha_in"] += delta_in
+    s["alpha_out"] -= delta_in
+    s["tao_in"] -= out
+    s["volume"] += out
+
+
+def tao_usd_price(state: dict | None, now: int):
+    if state is None or now - state["fed_at"] > TAO_USD_PRICE_MAX_AGE:
+        return None
+    step = -((-TAO_USD_PRICE_MAX_STEP_PARTS * state["accepted"]) // 1_000_000_000)
+    return min(state["accepted"] + step * max(0, now - state["fed_at"]), state["feed"])
+
+
+def _limit(price: int, bps: int) -> int:
+    v = U64F64.safe_div(U64F64.mul(price, U64F64.from_int(bps)), U64F64.from_int(10_000))
+    return U64F64.to_int(U64F64.mul(v, U64F64.from_int(1_000_000_000)))
+
+
+def mint_gamma_emission_share(subnets: dict, g: dict, netuid: int, target: int, block: int) -> dict | None:
+    """subnets/gamma.rs mint_gamma_emission_share, all-or-nothing like its storage layer.
+    Returns what it did, or None when it failed (state untouched)."""
+    s = subnets[netuid]
+    unconverted = s["unconverted"].get(str(target), 0)
+    t = subnets.get(target)
+    if not unconverted or t is None or not s["subtoken"] or not t["subtoken"]:
+        return None
+    if not (g.get("gamma_enabled") and t["gamma_enabled"]):
+        return None
+    if s["fast_price"] is None or t["fast_price"] is None:
+        return None  # SlippageTooHigh
+    bps = GAMMA_EMISSION_MAX_SLIPPAGE_BPS
+    spot_s, spot_t = current_price(s), current_price(t)
+    floor = _limit(max(s["fast_price"], spot_s), 10_000 - bps)
+    ceiling = _limit(min(t["fast_price"], spot_t), 10_000 + bps)
+    # get_max_amount_add(target, ceiling): a simulated buy of 1000 x SubnetTAO
+    sim = swap_quote(t, True, min(t["tao_in"] * 1000, U64_MAX), ceiling, False)
+    if sim is None:
+        return None
+    max_add = sim[0] + sim[2]
+    room = U64F64.to_int(U64F64.safe_div(U64F64.from_int(max_add), spot_s))
+    room = min(room, s["alpha_in"] * 1000)
+    mark = min(t["gamma_price"], spot_t)
+    usd = tao_usd_price(g.get("tao_usd"), block)
+    work_s, work_t = dict(s), dict(t)
+    amount = min(unconverted, room)
+    sale = swap_quote(work_s, False, amount, floor, False)
+    if sale is None:
+        return None
+    a_in, tao_out, fee = sale
+    _apply_sell(work_s, a_in, tao_out)
+    if fee:  # settle_alpha_fee_to_author: the fee alpha sold fee-free, its TAO to the author
+        f = swap_quote(work_s, False, fee, 1000, True)
+        if f is None:
+            return None
+        _apply_sell(work_s, f[0], f[1])
+    buy = swap_quote(work_t, True, tao_out, 1_000_000_000_000_000_000, False)
+    if buy is None:
+        return None
+    b_in, alpha, b_fee = buy
+    if b_in + b_fee != tao_out:
+        return None  # SlippageTooHigh (a refund)
+    _apply_buy(work_t, b_in, alpha, tao_out)
+    value = U64F64.to_int(U64F64.mul(mark, U64F64.from_int(alpha)))
+    if usd is None:
+        return None  # TaoUsdPriceUnavailable
+    gamma = min(value * usd // 1_000_000_000, U64_MAX)
+    if gamma < MIN_GAMMA_AMOUNT:
+        return None  # AmountTooLow
+    work_t["alpha_burned"] += alpha
+    work_s["unconverted"] = dict(s["unconverted"])
+    work_s["unconverted"][str(target)] = unconverted - (a_in + fee)
+    subnets[netuid].update(work_s)
+    subnets[target].update({k: v for k, v in work_t.items() if k != "unconverted"})
+    return {"alpha_sold": a_in + fee, "tao": tao_out, "alpha_burned": alpha, "gamma": gamma}
+
+
 # -- emission shares -----------------------------------------------------------------------
 def subnets_to_emit_to(subnets: dict, order: list[int]) -> list[int]:
     return [n for n in order if n != 0 and subnets[n]["first_emission"] is not None
@@ -332,6 +488,22 @@ def drain_pending(subnets: dict, order: list[int], g: dict, block: int) -> list[
     return ran
 
 
+def allot_gamma_emission(s: dict) -> None:
+    """subnets/gamma.rs allot_gamma_emission: the epoch moves the pending gamma alpha to the
+    shares' unconverted balances; the rounding remainder stays pending."""
+    pending = s["pending_gamma"]
+    total = min(sum(v for _, v in s["gamma_shares"]), U64_MAX)
+    if pending == 0 or total == 0:
+        return
+    allotted = 0
+    unconv = s.setdefault("unconverted", {})
+    for target, share in s["gamma_shares"]:
+        a = min(pending * share // total, U64_MAX)
+        unconv[str(target)] = unconv.get(str(target), 0) + a
+        allotted += a
+    s["pending_gamma"] = pending - allotted
+
+
 # -- moving prices --------------------------------------------------------------------------
 def update_moving_price(s: dict, block: int, moving_alpha_i96: int) -> None:
     spot = current_price(s)
@@ -471,10 +643,15 @@ def block_step(snap: dict, block: int | None = None, inplace: bool = False) -> d
                                      "miner_alpha": U96F32.to_int(server)})
     # drain_pending: epochs. Their payout is not modelled; the counters drain as on chain.
     ran = drain_pending(subnets, order, g, block)
-    for n in ran:
+    report["gamma"] = []
+    for n in sorted(ran):  # distribute_emissions_to_subnets walks a BTreeMap
         s = subnets[n]
         for k in ("pending_server", "pending_validator", "pending_root", "pending_owner"):
             s[k] = 0
+        allot_gamma_emission(s)
+        for target, _ in s["gamma_shares"]:
+            done = mint_gamma_emission_share(subnets, g, n, target, block)
+            report["gamma"].append({"netuid": n, "target": target, "result": done})
     report["epochs"] = ran
     # moving prices, then root prop
     for n in nonroot:

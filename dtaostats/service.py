@@ -224,6 +224,7 @@ class Loop:
         self.push = self.rpc.scheme in ("ws", "wss")
         self.netuids: list[int] | None = None
         self.netuids_count = None
+        self.pairs: list | None = None
         self.last_written: int | None = None
         self.fc = _load_forecast(settings)
         self.fc_thread: threading.Thread | None = None
@@ -255,14 +256,15 @@ class Loop:
 
     # -- one block --------------------------------------------------------------------------
     def _snapshot(self, block_hash: str) -> dict:
-        snap = chain.fetch_snapshot(self.rpc, block_hash, self.netuids or [])
+        snap = chain.fetch_snapshot(self.rpc, block_hash, self.netuids or [], self.pairs)
         g = snap["globals"]
         if self.netuids is None or g["total_networks"] != self.netuids_count or snap["block"] % 100 == 0:
             # first run, a changed subnet count, or every 100 blocks (a dissolve and a new
             # registration in one block keep the count): list the netuids again here
             self.netuids = chain.list_netuids(self.rpc, block_hash)
             self.netuids_count = g["total_networks"]
-            snap = chain.fetch_snapshot(self.rpc, block_hash, self.netuids)
+            snap = chain.fetch_snapshot(self.rpc, block_hash, self.netuids, self.pairs)
+        self.pairs = chain.gamma_pairs(snap)
         return snap
 
     def process(self, block_hash: str) -> int:
