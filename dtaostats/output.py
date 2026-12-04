@@ -104,7 +104,7 @@ def build_csv(rows: dict[int, dict], horizons: list[int], scenarios: list[str] =
             _pct4(pd.get("28")) if 28 in horizons else "",
             _pct4(r["net_yield_4week"]), _pct4(100 * r["miner_burned"]), _pct4(r["est_yield_4week"]),
             _num(r["trading_price"]), _num(r["moving_price"]), _num(r["alpha_staked"]),
-            r["registered_at_block"], "True" if r["dereg"] else "False", _num(r["emission_share"]),
+            r["registered_at_block"], r["dereg"], _num(r["emission_share"]),
             _num(r["tao_emission"]), _num(r["tao_injected"]), _num(r["alpha_injected"]),
             _num(r["chain_buy_tao"]), _num(r["alpha_emission"]), _num(r["root_alpha"]),
             _num(r["staker_alpha"]), _num(r["miner_alpha"]), _num(r["root_share"]),
@@ -154,6 +154,9 @@ def build_json(block: int, write_time: float, rows: dict[int, dict], meta: dict,
     doc = {"time": write_time, "block": block}
     for r in ordered(rows):
         doc[f"sn{r['netuid']}"] = subnet_json(r)
+    for k in ("emission", "locked_increase", "root_selling", "burned"):  # read by the frontend
+        if k in totals:
+            doc[k] = _jnum(totals[k])
     doc["totals"] = {k: _jnum(v) if isinstance(v, float) else v for k, v in totals.items()}
     doc["meta"] = meta
     return json.dumps(doc, allow_nan=False)

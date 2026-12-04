@@ -110,7 +110,9 @@ class NpSim:
         self.pend_root = grid(lambda s: s["pending_root"])
         self.pend_val = grid(lambda s: s["pending_validator"])
         self.pend_gamma = grid(lambda s: s["pending_gamma"])
-        self.unconverted: dict[tuple[int, int], np.ndarray] = {}
+        self.unconverted: dict[tuple[int, int], np.ndarray] = {
+            (self.idx[n], int(t)): np.full(S, float(v)) for n in self.netuids
+            for t, v in subs[n].get("unconverted", {}).items()}
         self.burned = np.zeros((S, N))
         self.bar = np.full(S, g["gate_bar"] / U64)
         self.sold_tao = {k: np.zeros(S) for k in ("root", "miner", "staker")}

@@ -13,7 +13,8 @@ the result is compared value by value with the state the chain stored at B:
   SubnetAlphaOut, SubnetProtocolAlpha, AlphaAssets.AlphaBurned.
 
 A subnet whose epoch ran in B is compared on everything above except the pool and burn
-counters, which the epoch's payout (gamma conversion, burns, recycles) also moves.
+counters, which the epoch's Yuma payout (burns, recycles) also moves; its gamma conversion is
+modelled, so the prices it moves and the target subnet's pool are compared too.
 Every compared value is an integer (rao or fixed-point bits): a match is exact.
 """
 from __future__ import annotations
@@ -50,6 +51,8 @@ def compare(before: dict, after: dict) -> dict:
         if no_trade and n not in epochs:
             fields += POOL_FIELDS
             untouched += 1
+        if c.get("unconverted"):
+            fields.append("unconverted")
         for f in fields:
             stat = per_field.setdefault(f, [0, 0])
             stat[0] += 1
@@ -81,6 +84,7 @@ def compare(before: dict, after: dict) -> dict:
         "details": mismatches[:50],
         "model_seconds": model_s,
         "tao_emitted": rep["emission"],
+        "gamma_conversions": [x for x in rep.get("gamma", []) if x["result"]],
     }
 
 
@@ -105,6 +109,7 @@ def format_result(r: dict) -> str:
         f"{r['values_checked']} values on {r['subnets']} subnets, all integers compared exactly",
         f"  emitting {r['emitting']}, chain buys {r['chain_buys']}, epochs {r['epochs'] or 'none'}, "
         f"pool state compared on {r['pool_compared']} subnets untouched by trades, "
+        f"gamma conversions {len(r.get('gamma_conversions', []))}, "
         f"gate bar refresh {'yes' if r['gate_refresh'] else 'no'}, root sells {r['root_sell']}, "
         f"model {r['model_seconds'] * 1000:.0f} ms",
     ]

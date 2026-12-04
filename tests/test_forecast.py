@@ -16,8 +16,10 @@ class Forecast(unittest.TestCase):
 
     def test_follows_the_exact_model_over_360_blocks(self):
         # No selling, no epoch payouts (exact.py drains epochs without paying them out).
-        sim = forecast_np.NpSim(self.snap, [Scenario("hold", 0, 0, 0)], epoch_effects=False)
-        st = self.snap
+        import copy
+        st = copy.deepcopy(self.snap)
+        st["globals"]["gamma_enabled"] = False  # exact.py would convert gamma; Yuma it does not run
+        sim = forecast_np.NpSim(st, [Scenario("hold", 0, 0, 0)], epoch_effects=False)
         for _ in range(360):
             st = exact.block_step(st)["state"]
             sim.step(1)

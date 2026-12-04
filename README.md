@@ -49,6 +49,12 @@ python -m dtaostats --check               # verify the model on the finalized he
 python -m dtaostats --compare --node wss://archive.chain.opentensor.ai:443   # vs dtaostats.io
 ```
 
+`--compare` and the public endpoints are development tools; the service talks only to
+`NODE_URL`. The public entrypoint keeps recent state only and answers HTTP 429 when busy:
+use `wss://archive.chain.opentensor.ai:443` for past blocks. Requests are retried with a
+growing pause (a 429's `Retry-After` when given) and the loop backs off while the node is
+unreachable, keeping the last good files.
+
 ## Settings
 
 | Variable | Flag | Default | Meaning |
@@ -98,23 +104,42 @@ first, then the new fields, among them:
 forecast finishes (≈30 s after start) the forecast cells are empty / `null`; the last one is
 kept in `state/forecast.json` for restarts. Files are written to a temp name and renamed.
 
+Fields the Part 1 frontend reads (it fills extra columns when they are present), with
+these exact names:
+
+| Field | Where | Meaning |
+|---|---|---|
+| `moving_price` | `snN` | `SubnetMovingPrice`, the EMA that sets emission shares and the prune order |
+| `registered_at` | `snN` | registration block as the site shows it, max(`NetworkRegisteredAt`, 4,920,350); the raw block is `registered_at_block` |
+| `dereg` | `snN` | `"now"` for the subnet `get_network_to_prune` returns; for an immune subnet whose moving price is already below that one's, the hours until its immunity ends (`"9.3H"`, `"16H"`); else `""` |
+| `emission` | top level | TAO emitted per block (0.5 since the halving) |
+| `root_selling` | top level | TAO value per block of root's alpha (Σ root alpha × price), 0 while the chain recycles it; 0.132 at 9,651,270, as the site's footer |
+| `burned` | top level | TAO value per block of alpha burned or recycled: burn and recycle slots, miner slot × `MinerBurned`, gamma shares; 0.079 at 9,651,270 (site: 0.078, from its own burn figures) |
+| `locked_increase` | top level | Σ `tao_locked` after the next block's hook (no trades) minus now; 0.177 at 9,651,270 (site: 0.124, formula not published) |
+
+`totals` also has `tao_in_total` and `tao_locked_total` (1,881,856.9 and 916,582.5 at
+9,651,270, the site's footer to the last digit).
+
 ## Verify against the chain
 
 `--check B` reads the state at B-1, applies B's block hook with `dtaostats/exact.py` (a
 bit-for-bit port of the v498 coinbase, swap and moving-price code in `substrate_fixed`,
 `Perquintill` and safe-bigmath arithmetic) and compares with what the chain stored at B: the
 emission counters, the five pending emissions, the three moving prices, `RootProp`, the
-balancer weight and reservoirs, the epoch schedule and `EmissionGateBar` on every subnet,
+balancer weight and reservoirs, the epoch schedule, `UnconvertedGammaEmission` and
+`EmissionGateBar` on every subnet, an epoch's gamma conversion (sale within the 2% floor,
+buy and burn on the target within its ceiling, the TAO/USD feed) included,
 and the pool reserves, protocol alpha and burn counter on every subnet no transaction traded
 in that block. Every compared value is an integer (rao or fixed-point bits).
 
 | Block | Values | Mismatches | Notes |
 |---|---|---|---|
-| 9,651,440 / 9,651,441 | 3,188 each | 0 | 45 chain buys |
-| 9,651,271 | 3,183 | 0 | epoch on sn131 |
-| 9,651,240 / 9,648,000 | 3,188 / 3,164 | 0 | gate bar refresh |
-| 9,650,000 / 9,649,000 / 9,646,000 | 3,183 / 3,183 / 3,159 | 0 | |
-| 9,647,000 / 9,645,555 / 9,644,444 / 9,643,333 | 3,154-3,164 | 0 | epochs on sn27, 32, 63, 94 |
+| 9,651,441 / 9,651,440 / 9,650,000 / 9,649,000 / 9,646,000 | 3,166-3,196 each | 0 | 43-45 chain buys each |
+| 9,651,240 / 9,648,000 | 3,196 / 3,172 | 0 | gate bar refresh |
+| 9,651,271 / 9,647,000 / 9,645,555 / 9,644,444 / 9,643,333 | 3,161-3,191 | 0 | epochs on sn131, 27, 32, 63, 94 |
+| 9,650,984 / 9,650,936 / 9,651,048 / 9,651,266 / 9,651,256 | 3,171-3,196 | 0 | epochs with gamma conversion: sn3→51, sn51→75, sn76→28 and 53, sn81→51, sn91→51 |
+| 9,632,160 (spec 497) | 3,142 | 0 | gate bar refresh |
+| **18 blocks** | **57,250** | **0** | |
 
 The vectorized forecast is checked against `exact.py` (`tests/test_forecast.py`): over 360
 blocks pool prices agree to 1e-9 relative and moving prices exactly (the chain's I96F32 floor
@@ -196,17 +221,18 @@ pip install --require-hashes -r requirements.txt
 python -m unittest discover -s tests -t .      # offline, about 16 s
 ```
 
-40 tests against recorded chain state and a stand-in node (`tests/fakenode.py`, HTTP and
+41 tests against recorded chain state and a stand-in node (`tests/fakenode.py`, HTTP and
 WebSocket): the storage hashing and SCALE decoding, the fixed-point and big-number
-arithmetic, the block replay against the chain (two recorded pairs), the comparison with
+arithmetic, the block replay against the chain (three recorded pairs, one with a gamma conversion), the comparison with
 dtaostats.io's files of block 9,651,270, the vectorized forecast against the exact model,
 scenario arrays against scenarios run alone, scenario ordering (more selling, lower prices),
 sell timing, the settings, the file formats, the loop, `--once` and `--check` end to end.
 
 ## Known limits
 
-- An epoch's payout (Yuma, the root basket queue, gamma conversion) is not run exactly:
-  `--check` compares an epoch subnet's counters and schedule, not its pool.
-- `UnconvertedGammaEmission` from earlier epochs is not read (zero in the blocks checked).
+- Yuma is not run: an epoch's dividends, burns and the root basket queue are not modelled,
+  so `--check` compares an epoch subnet's counters, schedule and prices but not its pool
+  reserves. Its gamma conversion is modelled and checked; the gamma deposit credit is
+  assumed to succeed.
 - The forecast's epochs ignore the per-block epoch cap.
 - Needs numpy, installed when the image is built.
