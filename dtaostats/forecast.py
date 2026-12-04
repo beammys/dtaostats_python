@@ -106,6 +106,7 @@ class Sim:
         self.pend_miner = [float(s["pending_server"]) for s in ns]
         self.pend_root = [float(s["pending_root"]) for s in ns]
         self.pend_gamma = [float(s["pending_gamma"]) for s in ns]
+        self.unconverted: dict[tuple[int, int], float] = {}
         self.burned = [0.0] * len(ns)
         self.sold_root_tao = 0.0
         self.sold_miner_tao = 0.0
@@ -277,16 +278,19 @@ class Sim:
             self._gamma(i)
 
     def _gamma(self, i: int) -> None:
+        """allot_gamma_emission + mint_gamma_emission_share, in floats. Alpha a share cannot
+        convert stays allotted to it for the next epoch (UnconvertedGammaEmission)."""
         pending = self.pend_gamma[i]
         total = sum(v for _, v in self.gamma[i])
-        if pending <= 0 or total <= 0:
+        if total <= 0:
             return
-        allotted = 0.0
+        self.pend_gamma[i] = 0.0
         for target, share in self.gamma[i]:
-            amount = pending * share / total
-            allotted += amount
+            key = (i, target)
+            amount = self.unconverted.get(key, 0.0) + pending * share / total
+            self.unconverted[key] = amount
             j = self.idx.get(target)
-            if j is None or not self.gamma_enabled[j]:
+            if amount <= 0 or j is None or not self.gamma_enabled[j]:
                 continue
             p_own = self.price(i)
             p_tgt = self.price(j)
@@ -305,9 +309,7 @@ class Sim:
             tao = self._sell(i, sell, self.fee[i])
             bought = self._buy(j, tao, self.fee[j])
             self.burned[j] += bought
-        self.pend_gamma[i] = pending - allotted
-        # alpha that could not be converted stays pending for the next epoch (chain keeps
-        # it in UnconvertedGammaEmission); approximate by leaving it in the pending total.
+            self.unconverted[key] = amount - sell
 
     def prices(self) -> dict[int, float]:
         return {n: self.price(self.idx[n]) for n in self.netuids}
