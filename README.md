@@ -5,7 +5,7 @@ finalized block of a subtensor node. It loops by itself, one JSON per block, and
 the live runtime (spec 498, subtensor tag `v498`) in the runtime's own integer arithmetic.
 
 - **Exact.** `python -m dtaostats --check` replays real blocks from their parent's state and
-  compares every value with what the chain stored. On ten spec-498 blocks: 31,701 integers
+  compares every value with what the chain stored. On 18 blocks: 57,250 integers
   (rao and fixed-point bits), **0 mismatches** (see [Verify](#verify-against-the-chain)).
 - **Same numbers as dtaostats.io** where the definitions are unchanged: same 132 rows in the
   same order, prices and pool columns to float rounding (≤ 4e-15 relative), and every
@@ -44,7 +44,10 @@ python -m dtaostats --compare --node wss://archive.chain.opentensor.ai:443   # v
 ```
 
 `--compare` and the public endpoints are development tools; the service itself talks only
-to `NODE_URL`.
+to `NODE_URL`. The public entrypoint keeps recent state only and answers HTTP 429 when busy:
+use `wss://archive.chain.opentensor.ai:443` for past blocks. Every request is retried with
+a growing pause (the `Retry-After` of a 429 when given), and the loop backs off up to 60 s
+while the node is unreachable, keeping the last good files.
 
 ## Settings
 
@@ -89,6 +92,22 @@ emission, chain buys, injection, root's alpha in TAO, sum of moving prices and w
 sells, the emission gate bar, `dereg_next`) and `meta` (block hash and time, spec version,
 settings, forecast `from_block`/`age_blocks`/`run_s`, RPC usage, read and compute seconds).
 
+Fields the Part 1 frontend reads (it fills extra columns when they are present), with
+these exact names:
+
+| Field | Where | Meaning |
+|---|---|---|
+| `moving_price` | `snN` | `SubnetMovingPrice`, the EMA that sets emission shares and the prune order |
+| `registered_at` | `snN` | registration block as the site shows it, max(`NetworkRegisteredAt`, 4,920,350); the raw block is `registered_at_block` |
+| `dereg` | `snN` | `"now"` for the subnet `get_network_to_prune` returns; for an immune subnet whose moving price is already below that one's, the hours until its immunity ends (`"9.3H"`, `"16H"`); else `""` |
+| `emission` | top level | TAO emitted per block (0.5 since the halving) |
+| `root_selling` | top level | TAO value per block of root's alpha (Σ root alpha × price); 0 while the sum of moving prices is ≤ 1 and the chain recycles it. 0.132 at 9,651,270, as the site's footer |
+| `burned` | top level | TAO value per block of alpha burned or recycled: burn and recycle slots, the miner slot × `MinerBurned`, and gamma shares (bought and burned at their target). 0.079 at 9,651,270; the site's footer shows 0.078 from its own burn figures |
+| `locked_increase` | top level | Σ `tao_locked` after the next block's hook (no trades) minus Σ `tao_locked` now. 0.177 at 9,651,270; the site's footer shows 0.124 from a formula that is not published |
+
+`totals` also has `tao_in_total` and `tao_locked_total` (1,881,856.9 and 916,582.5 at
+9,651,270, the site's footer to the last digit).
+
 Before the first forecast finishes (about a minute after start) the drop and 4-week-net
 cells are empty in the CSV and `null` in the JSON; afterwards every block shows the newest
 finished forecast (`meta.forecast.from_block`, usually 4-5 blocks old). The last forecast is
@@ -112,27 +131,30 @@ including its `log2`/`ln`/`exp`), `Perquintill`, and safe-bigmath's `pow_ratio_s
 - `emit_to_subnets`: the subnet's emission weights, root's cut off the validator slot, gamma
   shares, the root-sell flag;
 - `drain_pending`: the epoch schedule with `MaxEpochsPerBlock`;
+- `allot_gamma_emission`, `mint_gamma_emission_share`: an epoch's gamma conversion, the sale
+  within the 2% floor (with the fee alpha sold for the block author), the buy and burn on the
+  target within its 2% ceiling, the TAO/USD feed's age and the minimum gamma, all or nothing;
 - `update_moving_price` (slow EMA, stored as I96F32), fast EMA, gamma price, `RootProp`.
 
 Compared exactly on every subnet: `SubnetTaoInEmission`, `SubnetAlphaInEmission`,
 `SubnetAlphaOutEmission`, `SubnetExcessTao`, the five pending emissions, `SubnetMovingPrice`,
 `SubnetFastMovingPrice`, `SubnetGammaPrice`, `RootProp`, `SwapBalancer`, both reservoirs,
-`LastEpochBlock`, `BlocksSinceLastStep`, `PendingEpochAt`, and `EmissionGateBar`. On subnets
+`LastEpochBlock`, `BlocksSinceLastStep`, `PendingEpochAt`, `UnconvertedGammaEmission`, and
+`EmissionGateBar`. On subnets
 no transaction traded in that block (`SubnetVolume` grew only by the chain buy) and with no
-epoch, also `SubnetTAO`, `SubnetAlphaIn`, `SubnetAlphaOut`, `SubnetProtocolAlpha` and
+epoch payout, also `SubnetTAO`, `SubnetAlphaIn`, `SubnetAlphaOut`, `SubnetProtocolAlpha` and
 `AlphaAssets.AlphaBurned`.
 
 Results (archive node, 4 Dec 2026):
 
 | Block | Spec | Values | Mismatches | Notes |
 |---|---|---|---|---|
-| 9,651,440 / 9,651,441 | 498 | 3,188 each | 0 | 45 chain buys |
-| 9,651,271 | 498 | 3,178 | 0 | epoch on sn131 |
-| 9,651,240 | 498 | 3,188 | 0 | gate bar refresh, epoch on sn107 |
-| 9,650,000 / 9,649,000 / 9,646,000 | 498 | 3,183 / 3,183 / 3,159 | 0 | |
-| 9,648,000 | 498 | 3,164 | 0 | gate bar refresh |
-| 9,647,000 / 9,645,555 / 9,644,444 / 9,643,333 | 498 | 3,154-3,164 | 0 | epochs on sn27, 32, 63, 94 |
-| 9,632,160 | 497 | 3,135 | 0 | gate bar refresh |
+| 9,651,441 / 9,651,440 / 9,650,000 / 9,649,000 / 9,646,000 | 498 | 3,166-3,196 each | 0 | 43-45 chain buys each |
+| 9,651,240 / 9,648,000 | 498 | 3,196 / 3,172 | 0 | gate bar refresh, epoch on sn107 |
+| 9,651,271 / 9,647,000 / 9,645,555 / 9,644,444 / 9,643,333 | 498 | 3,161-3,191 | 0 | epochs on sn131, 27, 32, 63, 94 |
+| 9,650,984 / 9,650,936 / 9,651,048 / 9,651,266 / 9,651,256 | 498 | 3,171-3,196 | 0 | epochs with gamma conversion: sn3→51, sn51→75, sn76→28 and 53, sn81→51, sn91→51 |
+| 9,632,160 | 497 | 3,142 | 0 | gate bar refresh (the previous runtime) |
+| **18 blocks** | | **57,250** | **0** | |
 
 The model takes 15-30 ms per block. The forecast's float model is in turn checked against
 `exact.py` (`tests/test_forecast.py`): over 360 blocks the pool prices agree to 1e-9
@@ -250,11 +272,11 @@ Measured against the public finney node and on an AMD Ryzen 7 9700X:
 python -m unittest discover -s tests -t .      # offline, about 15 s
 ```
 
-37 tests, no network: a recorded stand-in node (`tests/fakenode.py`) answers over HTTP and
+38 tests, no network: a recorded stand-in node (`tests/fakenode.py`) answers over HTTP and
 WebSocket with the node's own recorded answers for blocks 9,651,270-9,651,271. They cover the
 storage hashing and SCALE decoding, the fixed-point and big-number arithmetic (safe-bigmath's
-own test vectors), the block replay against the chain (two recorded block pairs, one a gate
-refresh), the comparison with dtaostats.io's files of block 9,651,270, the float forecast
+own test vectors), the block replay against the chain (three recorded block pairs, one a gate
+refresh, one an epoch with a gamma conversion), the comparison with dtaostats.io's files of block 9,651,270, the float forecast
 against the exact model, the scenarios, the file formats and horizons, the loop, `--once` and
 `--check` end to end, and the settings.
 
@@ -276,11 +298,11 @@ against the exact model, the scenarios, the file formats and horizons, the loop,
 
 ## Known limits
 
-- An epoch's payout (Yuma, dividends, the root basket queue, gamma conversion) is not run
-  exactly: `--check` compares an epoch subnet's emission counters and schedule but not its
-  pool, and the forecast uses the last epoch's `MinerBurned` and the gamma rules in floats.
-- `UnconvertedGammaEmission` left from earlier epochs is not read (zero on every subnet in
-  the blocks checked).
+- Yuma is not run: an epoch's dividends, incentives, burns and the root basket queue are not
+  modelled, so `--check` compares an epoch subnet's counters, schedule and prices but not its
+  pool reserves, and the forecast withholds the last epoch's `MinerBurned`. The epoch's gamma
+  conversion is modelled exactly (sale within the floor, buy and burn within the ceiling,
+  the TAO/USD feed) and checked; the gamma deposit credit is assumed to succeed.
 - The forecast's epochs ignore the per-block epoch cap (an epoch deferred by one block).
 - `tao_dereg_excess` differs from the site's by up to 2.6e-7 relative where the pool weights
   are not exactly 50/50; the site's exact balancer variant was not recovered.

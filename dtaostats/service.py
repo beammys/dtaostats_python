@@ -222,6 +222,7 @@ class Loop:
         self.rpc = Rpc(settings.node)
         self.netuids: list[int] | None = None
         self.netuids_count = None
+        self.pairs: list | None = None
         self.last_written: int | None = None
         self.fc = _load_forecast(settings)
         self.pool = None
@@ -230,14 +231,15 @@ class Loop:
         self.spec = None
 
     def _snapshot(self, number: int, block_hash: str) -> dict:
-        snap = chain.fetch_snapshot(self.rpc, block_hash, self.netuids or [])
+        snap = chain.fetch_snapshot(self.rpc, block_hash, self.netuids or [], self.pairs)
         if (self.netuids is None or snap["globals"]["total_networks"] != self.netuids_count
                 or number % 100 == 0):
             # first run, a changed subnet count, or every 100 blocks (a dissolve and a new
             # registration in one block keep the count): list the netuids again here
             self.netuids = chain.list_netuids(self.rpc, block_hash)
             self.netuids_count = snap["globals"]["total_networks"]
-            snap = chain.fetch_snapshot(self.rpc, block_hash, self.netuids)
+            snap = chain.fetch_snapshot(self.rpc, block_hash, self.netuids, self.pairs)
+        self.pairs = chain.gamma_pairs(snap)
         if snap["block"] != number:
             raise RpcError(f"node returned block {snap['block']} for {number}")
         return snap

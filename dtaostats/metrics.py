@@ -55,6 +55,38 @@ def network_to_prune(snap: dict) -> int | None:
     return None if best is None else best[1]
 
 
+def dereg_markers(snap: dict, prune: int | None) -> dict[int, str]:
+    """"now" for the subnet the chain prunes next (get_network_to_prune). An immune subnet
+    whose moving price is already below that one's gets the hours until its immunity ends
+    ("9.3H", "16H"): it becomes the candidate then unless its price recovers."""
+    out: dict[int, str] = {}
+    if prune is None:
+        return out
+    out[prune] = "now"
+    block = snap["block"]
+    imm = snap["globals"]["immunity_period"]
+    bar = exact.moving_price_u64f64(snap["subnets"][prune])
+    for n, s in snap["subnets"].items():
+        if n in (0, prune) or s["first_emission"] is None:
+            continue
+        left = s["registered_at"] + imm - block
+        if left > 0 and exact.moving_price_u64f64(s) < bar:
+            hours = left * 12 / 3600
+            out[n] = f"{hours:.1f}H" if hours < 10 else f"{hours:.0f}H"
+    return out
+
+
+def _locked_total(state: dict, rows: dict) -> float:
+    total = 0.0
+    for n in rows:
+        s = state["subnets"][n]
+        T, A = s["tao_in"] / E9, s["alpha_in"] / E9
+        P = s["protocol_alpha"] / E9
+        H = s["alpha_staked"] / E9 + P
+        total += _ratio(T * A, A + H - P)
+    return total
+
+
 def block_flows(snap: dict) -> dict:
     """The emission terms of the next block, from this block's state (exact model)."""
     rep = exact.block_step(snap)
@@ -71,6 +103,7 @@ def subnet_rows(snap: dict, alpha_out_mode: str = "chain") -> dict[int, dict]:
     refund_block = g["refund_deploy_block"]
     flows = block_flows(snap)
     prune = network_to_prune(snap)
+    dereg_marks = dereg_markers(snap, prune)
     rows = {}
     for n in sorted(subs):
         s = subs[n]
@@ -136,7 +169,7 @@ def subnet_rows(snap: dict, alpha_out_mode: str = "chain") -> dict[int, dict]:
             "tempo": s["tempo"],
             "emitting": n in flows["subnets"],
             "emission_enabled": s["emission_enabled"],
-            "dereg": n == prune,
+            "dereg": dereg_marks.get(n, ""),
             "immune_until": s["registered_at"] + g["immunity_period"],
             "emission_share": U64F64.to_float(f.get("share", 0)),
             "tao_emission": f.get("tao_emission", 0) / 2**32 / E9,
@@ -159,7 +192,22 @@ def subnet_rows(snap: dict, alpha_out_mode: str = "chain") -> dict[int, dict]:
         "chain_buy_tao": sum(r["chain_buy_tao"] for r in rows.values()),
         "tao_injected": sum(r["tao_injected"] for r in rows.values()),
         "root_alpha_tao": sum(r["root_alpha"] * r["price"] for r in rows.values()),
+        "tao_in_total": sum(r["tao_in"] for r in rows.values()),
+        "tao_locked_total": sum(r["tao_locked"] for r in rows.values()),
     }
+    # The four footer figures of dtaostats.io, under the names the Part 1 frontend reads
+    # (TAO per block): emission, root selling, burned as alpha, increase of locked TAO.
+    burned = 0.0
+    for n, r in rows.items():
+        s = subs[n]
+        ew = list(s["emission_weights"]) + [0] * 5
+        withheld = ew[4] / U64_MAX * r["miner_burned"]
+        gamma = sum(v for _, v in s["gamma_shares"]) / U64_MAX
+        burned += r["price"] * r["alpha_emission"] * (ew[0] / U64_MAX + ew[1] / U64_MAX + withheld + gamma)
+    totals["emission"] = flows["emission"] / E9
+    totals["root_selling"] = totals["root_alpha_tao"] if flows["root_sell"] else 0.0
+    totals["burned"] = burned
+    totals["locked_increase"] = _locked_total(flows["state"], rows) - totals["tao_locked_total"]
     return {"rows": rows, "totals": totals, "next_state": flows["state"]}
 
 

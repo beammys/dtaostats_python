@@ -106,7 +106,9 @@ class Sim:
         self.pend_miner = [float(s["pending_server"]) for s in ns]
         self.pend_root = [float(s["pending_root"]) for s in ns]
         self.pend_gamma = [float(s["pending_gamma"]) for s in ns]
-        self.unconverted: dict[tuple[int, int], float] = {}
+        self.unconverted: dict[tuple[int, int], float] = {
+            (self.idx[n], int(t)): float(v) for n in self.netuids
+            for t, v in subs[n].get("unconverted", {}).items()}
         self.burned = [0.0] * len(ns)
         self.sold_root_tao = 0.0
         self.sold_miner_tao = 0.0

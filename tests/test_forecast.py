@@ -12,9 +12,12 @@ class Forecast(unittest.TestCase):
         cls.snap = snapshot(9651270)
 
     def test_float_model_follows_the_exact_model_over_360_blocks(self):
-        # No selling, no epoch payouts (exact.py drains epochs without paying them out).
-        sim = forecast.Sim(self.snap, root_sell=0.0, epoch_effects=False)
-        st = self.snap
+        # No selling and no epoch payouts on either side (gamma conversion switched off in
+        # the exact model; Yuma's payouts it does not run).
+        import copy
+        st = copy.deepcopy(self.snap)
+        st["globals"]["gamma_enabled"] = False
+        sim = forecast.Sim(st, root_sell=0.0, epoch_effects=False)
         for _ in range(360):
             st = exact.block_step(st)["state"]
             sim.step(1)

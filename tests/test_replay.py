@@ -25,6 +25,14 @@ class Replay(unittest.TestCase):
         self.assertTrue(r["gate_refresh"])
         self.assertEqual(r["per_field"]["EmissionGateBar"], [1, 0])
 
+    def test_gamma_conversion_at_an_epoch_matches(self):
+        # sn91's epoch converts its gamma share into sn51: a sale on sn91 within its 2%
+        # floor, a buy and burn on sn51, priced by the TAO/USD feed
+        r = self.check_pair(9651256)
+        self.assertEqual(r["epochs"], [91])
+        self.assertEqual([(g["netuid"], g["target"]) for g in r["gamma_conversions"]], [(91, 51)])
+        self.assertEqual(r["per_field"]["fast_price"][1], 0)
+
     def test_a_wrong_model_is_caught(self):
         before, after = snapshot(9651270), snapshot(9651271)
         after["subnets"][1]["pending_validator"] += 1
